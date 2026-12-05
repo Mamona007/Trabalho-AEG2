@@ -1,0 +1,284 @@
+#include <LiquidCrystal.h>
+
+// ============================================================================
+// CONFIGURAÇÕES GERAIS E PINAGEM (LCD 7,6,2,3,4,5 | BOTÕES 8,9,10,11 | RELÉ 12)
+// ============================================================================
+// LCD 16x2 paralelo (LiquidCrystal): RS=7, E=6, D4=2, D5=3, D6=4, D7=5
+#define LCD_RS              7
+#define LCD_E               6
+#define LCD_D4              2
+#define LCD_D5              3
+#define LCD_D6              4
+#define LCD_D7              5
+
+// Botões conforme referência (8, 9, 10, 11)
+#define BTN1_ENTER          8
+#define BTN2_BACK           9
+#define BTN3_LEFT           10
+#define BTN4_RIGHT          11
+
+// Relé movido para o pino 12 para liberar os pinos 8..11 para os botões
+#define PINO_RELE           12
+#define PINO_POTENCIOMETRO  A0
+
+// Faixa de simulação da temperatura pelo potenciômetro (0..1023 -> 20.0..100.0 C)
+const float SIM_TEMP_MIN_C  = 20.0;
+const float SIM_TEMP_MAX_C  = 100.0;
+
+// Limites térmicos do controle proporcional
+const float TEMP_MIN_C      = 25.0; // Abaixo ou igual a esta temp: 100% do ciclo ativo
+
+// ============================================================================
+// ESTRUTURAS E VARIÁVEIS GLOBAIS
+// ============================================================================
+struct Bebida {
+  const char* nome;
+  int volumeAlvoMl;
+  float tempMaxC; // Temperatura máxima (alvo) onde o relé desliga a resistência
+};
+
+Bebida cardapio[] = {
+  {"Espresso",    50,  88.0},
+  {"Longo",       110, 88.0},
+  {"Cha Quente",  150, 92.0},
+  {"Agua Quente", 200, 90.0}
+};
+const int TOTAL_BEBIDAS = sizeof(cardapio) / sizeof(cardapio[0]);
+
+enum EstadoSistema {
+  ESTADO_MENU,
+  ESTADO_PREPARANDO,
+  ESTADO_PRONTO,
+  ESTADO_FALTA_AGUA
+};
+
+EstadoSistema estadoAtual = ESTADO_MENU;
+int bebidaAtual = 0;
+
+float temperaturaAtual = 25.0;
+int volumeDosado = 0;
+bool reservatorioComAgua = true;
+
+// ============================================================================
+// BLOCO 1: INTERFACE (LCD LIQUIDCRYSTAL + BOTÕES 8..11)
+// ============================================================================
+LiquidCrystal lcd(LCD_RS, LCD_E, LCD_D4, LCD_D5, LCD_D6, LCD_D7);
+
+unsigned long tempoUltimoDebounce = 0;
+const unsigned long DELAY_DEBOUNCE = 200; // ms
+unsigned long tempoUltimaSimulacaoVol = 0;
+
+bool botaoPressionado(int pino) {
+  if (digitalRead(pino) == LOW) {
+    if (millis() - tempoUltimoDebounce > DELAY_DEBOUNCE) {
+      tempoUltimoDebounce = millis();
+      return true;
+    }
+  }
+  return false;
+}
+
+void inicializarInterface() {
+  lcd.begin(16, 2);
+  lcd.clear();
+
+  pinMode(BTN1_ENTER, INPUT_PULLUP);
+  pinMode(BTN2_BACK,  INPUT_PULLUP);
+  pinMode(BTN3_LEFT,  INPUT_PULLUP);
+  pinMode(BTN4_RIGHT, INPUT_PULLUP);
+}
+
+void atualizarDisplayInterface() {
+  lcd.clear();
+  char linha0[17];
+  char linha1[17];
+  int tempInteira = (int)temperaturaAtual;
+
+  switch (estadoAtual) {
+    case ESTADO_MENU:
+      snprintf(linha0, sizeof(linha0), ">%-15s", cardapio[bebidaAtual].nome);
+      snprintf(linha1, sizeof(linha1), "<L   R>  [ENTER]");
+      break;
+
+    case ESTADO_PREPARANDO:
+      snprintf(linha0, sizeof(linha0), "%-10s %3dC ", cardapio[bebidaAtual].nome, tempInteira);
+      snprintf(linha1, sizeof(linha1), "Vol:%3dml  Prep", volumeDosado);
+      break;
+
+    case ESTADO_PRONTO:
+      snprintf(linha0, sizeof(linha0), "%-10s %3dC ", cardapio[bebidaAtual].nome, tempInteira);
+      snprintf(linha1, sizeof(linha1), "STATUS: PRONTO! ");
+      break;
+
+    case ESTADO_FALTA_AGUA:
+      snprintf(linha0, sizeof(linha0), "ALERTA DE ERRO  ");
+      snprintf(linha1, sizeof(linha1), "FALTA AGUA!     ");
+      break;
+  }
+
+  lcd.setCursor(0, 0);
+  lcd.print(linha0);
+  lcd.setCursor(0, 1);
+  lcd.print(linha1);
+}
+
+void processarInterface() {
+  switch (estadoAtual) {
+    case ESTADO_MENU:
+      if (botaoPressionado(BTN4_RIGHT)) {
+        bebidaAtual = (bebidaAtual + 1) % TOTAL_BEBIDAS;
+        atualizarDisplayInterface();
+      } else if (botaoPressionado(BTN3_LEFT)) {
+        bebidaAtual = (bebidaAtual - 1 + TOTAL_BEBIDAS) % TOTAL_BEBIDAS;
+        atualizarDisplayInterface();
+      } else if (botaoPressionado(BTN1_ENTER)) {
+        if (!reservatorioComAgua) {
+          estadoAtual = ESTADO_FALTA_AGUA;
+        } else {
+          volumeDosado = 0;
+          estadoAtual = ESTADO_PREPARANDO;
+        }
+        atualizarDisplayInterface();
+      }
+      break;
+
+    case ESTADO_PREPARANDO:
+      if (botaoPressionado(BTN2_BACK)) {
+        estadoAtual = ESTADO_MENU;
+        atualizarDisplayInterface();
+        break;
+      }
+
+      if (!reservatorioComAgua) {
+        estadoAtual = ESTADO_FALTA_AGUA;
+        atualizarDisplayInterface();
+        break;
+      }
+
+      // Atualização periódica da tela e dosagem (substituir volume por ISR do fluxômetro)
+      if (millis() - tempoUltimaSimulacaoVol >= 300) {
+        tempoUltimaSimulacaoVol = millis();
+        volumeDosado += 5;
+
+        if (volumeDosado >= cardapio[bebidaAtual].volumeAlvoMl) {
+          estadoAtual = ESTADO_PRONTO;
+        }
+        atualizarDisplayInterface();
+      }
+      break;
+
+    case ESTADO_PRONTO:
+    case ESTADO_FALTA_AGUA:
+      if (botaoPressionado(BTN1_ENTER) || botaoPressionado(BTN2_BACK)) {
+        estadoAtual = ESTADO_MENU;
+        atualizarDisplayInterface();
+      }
+      break;
+  }
+}
+
+// ============================================================================
+// BLOCO 2: SIMULAÇÃO DE TEMPERATURA (POTENCIÔMETRO EM A0)
+// ============================================================================
+unsigned long tempoUltimaLeituraTemp = 0;
+const unsigned long INTERVALO_LEITURA_TEMP = 200; // ms
+int ultimaTempExibida = -999;
+
+void inicializarTemperatura() {
+  pinMode(PINO_POTENCIOMETRO, INPUT);
+}
+
+void lerTemperatura() {
+  if (millis() - tempoUltimaLeituraTemp < INTERVALO_LEITURA_TEMP) {
+    return;
+  }
+  tempoUltimaLeituraTemp = millis();
+
+  int leituraAdc = analogRead(PINO_POTENCIOMETRO);
+  float proporcao = leituraAdc / 1023.0;
+  float tempSimulada = SIM_TEMP_MIN_C + proporcao * (SIM_TEMP_MAX_C - SIM_TEMP_MIN_C);
+
+  temperaturaAtual = tempSimulada;
+
+  int tempInteira = (int)temperaturaAtual;
+  if (estadoAtual == ESTADO_PREPARANDO && tempInteira != ultimaTempExibida) {
+    ultimaTempExibida = tempInteira;
+    atualizarDisplayInterface();
+  }
+}
+
+// ============================================================================
+// BLOCO 3: CONTROLE DO PWM / RELÉ (RANGE VARIÁVEL T_MIN -> T_MAX)
+// ============================================================================
+unsigned long tempoInicioCicloRele = 0;
+const unsigned long JANELA_CICLO_MS = 2000; // Janela de 2s para não desgastar o relé
+
+float calcularDutyCyclePorTemperatura(float tempAtual, float tempMin, float tempMax) {
+  if (tempAtual >= tempMax) {
+    return 0.0;
+  }
+  if (tempAtual <= tempMin) {
+    return 1.0;
+  }
+  if (tempMax <= tempMin) {
+    return 0.0;
+  }
+
+  float duty = (tempMax - tempAtual) / (tempMax - tempMin);
+  if (duty < 0.0) duty = 0.0;
+  if (duty > 1.0) duty = 1.0;
+  return duty;
+}
+
+void inicializarControleRele() {
+  pinMode(PINO_RELE, OUTPUT);
+  digitalWrite(PINO_RELE, LOW);
+  tempoInicioCicloRele = millis();
+}
+
+void controlarPwmRele() {
+  if (estadoAtual != ESTADO_PREPARANDO || !reservatorioComAgua) {
+    digitalWrite(PINO_RELE, LOW);
+    return;
+  }
+
+  float tempMaxBebida = cardapio[bebidaAtual].tempMaxC;
+
+  if (temperaturaAtual >= tempMaxBebida) {
+    digitalWrite(PINO_RELE, LOW);
+    return;
+  }
+
+  float dutyCycle = calcularDutyCyclePorTemperatura(temperaturaAtual, TEMP_MIN_C, tempMaxBebida);
+  unsigned long tempoLigadoMs = (unsigned long)(JANELA_CICLO_MS * dutyCycle);
+
+  unsigned long agora = millis();
+  if (agora - tempoInicioCicloRele >= JANELA_CICLO_MS) {
+    tempoInicioCicloRele = agora;
+  }
+
+  if ((agora - tempoInicioCicloRele) < tempoLigadoMs) {
+    digitalWrite(PINO_RELE, HIGH);
+  } else {
+    digitalWrite(PINO_RELE, LOW);
+  }
+}
+
+// ============================================================================
+// SETUP E LOOP PRINCIPAL
+// ============================================================================
+void setup() {
+  Serial.begin(9600);
+  inicializarInterface();
+  inicializarTemperatura();
+  inicializarControleRele();
+
+  lerTemperatura();
+  atualizarDisplayInterface();
+}
+
+void loop() {
+  lerTemperatura();      // Bloco 2: Simulação via potenciômetro em A0
+  processarInterface();    // Bloco 1: Botões 8..11, estados e LCD
+  controlarPwmRele();    // Bloco 3: PWM proporcional e corte na temp. máxima
+}
