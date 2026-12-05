@@ -1,0 +1,128 @@
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+// ============================================================================
+// DEFINIÇÃO DOS PINOS (ARDUINO UNO)
+// ============================================================================
+const int PINO_ONE_WIRE    = 4;   // Sensor DS18B20 (com resistor pull-up de 4.7k)
+const int PINO_RELE        = 7;   // Pino de acionamento do módulo Relé
+const int PINO_PWM_SAIDA   = 9;   // Saída PWM para o filtro passa-baixas (R7)
+const int PINO_ENTRADA_ADC = A0;  // Leitura analógica pós-filtro (Pino 1 do LM358)
+const int PINO_SCHMITT_IN  = 2;   // Saída digital do Schmitt Trigger (Pino 7 do LM358)
+
+// ============================================================================
+// CONFIGURAÇÃO DO RELÉ E LIMIARES DE HISTERESE
+// ============================================================================
+// Módulos relé comuns para Arduino são ATIVOS EM NÍVEL BAIXO (LOW = Liga, HIGH = Desliga).
+// Se o seu módulo ligar com HIGH, basta inverter os dois valores abaixo.
+const int RELE_LIGADO      = LOW;
+const int RELE_DESLIGADO   = HIGH;
+
+const float TEMP_CORTE     = 120.0; // Corta a saída do relé ao atingir 120.0 °C
+const float TEMP_REARME    = 90.0;  // Reativa o relé quando baixar de 90.0 °C
+
+// ============================================================================
+// PARÂMETROS DE CALIBRAÇÃO E ESCALA (AMPLIADA PARA 0 A 125 °C)
+// ============================================================================
+const long TEMP_MIN_X100   = 0;      // 0.00 °C
+const long TEMP_MAX_X100   = 12500;  // 125.00 °C (permite ler acima de 120 °C)
+
+const int  PWM_MIN         = 0;
+const int  PWM_MAX         = 124;    // Mantém a mesma inclinação (1 PWM por °C)
+
+const int  ADC_MIN         = 25;     // Offset real do circuito em 0.00 °C
+const int  ADC_MAX         = 749;    // Fundo de escala recalibrado para 125.00 °C
+
+// ============================================================================
+// INSTÂNCIAS E VARIÁVEIS GLOBAIS
+// ============================================================================
+OneWire oneWire(PINO_ONE_WIRE);
+DallasTemperature sensors(&oneWire);
+DeviceAddress insideThermometer = { 0x28, 0xD9, 0xCD, 0x49, 0xF6, 0x9D, 0x3C, 0xFA };
+bool usarEnderecoEspecifico = false;
+
+unsigned long tempoUltimaLeitura = 0;
+const unsigned long INTERVALO_LEITURA = 300;
+float adcFiltrado = -1.0;
+bool releAtivo = true; // Inicia com o relé ativado (alimentando a saída)
+
+void setup() {
+  Serial.begin(9600);
+
+  pinMode(PINO_RELE, OUTPUT);
+  digitalWrite(PINO_RELE, RELE_LIGADO); // Garante relé ativado na inicialização
+
+  pinMode(PINO_PWM_SAIDA, OUTPUT);
+  pinMode(PINO_SCHMITT_IN, INPUT);
+
+  sensors.begin();
+  if (!usarEnderecoEspecifico) {
+    sensors.getAddress(insideThermometer, 0);
+  }
+  sensors.setResolution(insideThermometer, 10);
+}
+
+void loop() {
+  if (millis() - tempoUltimaLeitura >= INTERVALO_LEITURA) {
+    tempoUltimaLeitura = millis();
+
+    // 1. Leitura do sensor digital DS18B20
+    sensors.requestTemperatures();
+    float tempSensor = sensors.getTempC(insideThermometer);
+
+    if (tempSensor == DEVICE_DISCONNECTED_C) {
+      // Proteção de segurança: corta o relé se o sensor desconectar
+      releAtivo = false;
+      digitalWrite(PINO_RELE, RELE_DESLIGADO);
+      Serial.println("ERRO: Sensor DS18B20 desconectado! Rele cortado por seguranca.");
+      return;
+    }
+
+    // 2. Geração do sinal PWM proporcional à temperatura
+    long tempX100 = (long)(tempSensor * 100.0);
+    tempX100 = constrain(tempX100, TEMP_MIN_X100, TEMP_MAX_X100);
+    int valorPwm = map(tempX100, TEMP_MIN_X100, TEMP_MAX_X100, PWM_MIN, PWM_MAX);
+    analogWrite(PINO_PWM_SAIDA, valorPwm);
+
+    // 3. Leitura física do ADC com média sincronizada + filtro exponencial (EMA)
+    long somaAdc = 0;
+    for (int i = 0; i < 10; i++) {
+      somaAdc += analogRead(PINO_ENTRADA_ADC);
+      delay(2);
+    }
+    int leituraBruta = somaAdc / 10;
+
+    if (adcFiltrado < 0) {
+      adcFiltrado = leituraBruta;
+    } else {
+      adcFiltrado = (0.85 * adcFiltrado) + (0.15 * leituraBruta);
+    }
+
+    int leituraAdcReal = (int)(adcFiltrado + 0.5);
+    long tempPosFiltroX100 = map(leituraAdcReal, ADC_MIN, ADC_MAX, TEMP_MIN_X100, TEMP_MAX_X100);
+    float tempRealPosFiltro = tempPosFiltroX100 / 100.0;
+
+    // 4. Controle do Relé com Histerese (Corta >= 120 °C | Reativa < 90 °C)
+    // (Usa tempRealPosFiltro como referência; se preferir usar direto o sensor digital, troque por tempSensor)
+    if (releAtivo && tempRealPosFiltro >= TEMP_CORTE) {
+      releAtivo = false;
+      digitalWrite(PINO_RELE, RELE_DESLIGADO);
+    } else if (!releAtivo && tempRealPosFiltro < TEMP_REARME) {
+      releAtivo = true;
+      digitalWrite(PINO_RELE, RELE_LIGADO);
+    }
+
+    // 5. Leitura do estado lógico do Schmitt Trigger
+    int estadoSchmitt = digitalRead(PINO_SCHMITT_IN);
+
+    // 6. Exibição formatada no Monitor Serial
+    Serial.print("DS18B20: ");
+    Serial.print(tempSensor, 2);
+    Serial.print(" C | Pos-Filtro: ");
+    Serial.print(tempRealPosFiltro, 2);
+    Serial.print(" C | Rele: ");
+    Serial.print(releAtivo ? "ATIVADO" : "CORTADO");
+    Serial.print(" | Schmitt: ");
+    Serial.println(estadoSchmitt == HIGH ? "ALTO" : "BAIXO");
+  }
+}
