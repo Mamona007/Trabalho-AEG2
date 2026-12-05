@@ -16,8 +16,8 @@ const int PINO_SCHMITT_IN  = 2;   // Saída digital do Schmitt Trigger (Pino 7 d
 const int RELE_LIGADO      = LOW;   // Inverta para HIGH/LOW se o seu módulo acionar em nível alto
 const int RELE_DESLIGADO   = HIGH;
 
-const float TEMP_CORTE     = 60.0; // Corta a saída do relé ao atingir 120.0 °C
-const float TEMP_REARME    = 45.0;  // Reativa o relé quando baixar de 90.0 °C
+const float TEMP_CORTE     = 120.0; // Corta a saída do relé ao atingir 120.0 °C
+const float TEMP_REARME    = 90.0;  // Reativa o relé quando baixar de 90.0 °C
 
 // ============================================================================
 // PARÂMETROS DE CALIBRAÇÃO E ESCALA (0 A 125 °C COM RELÉ CONECTADO)
