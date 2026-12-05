@@ -1,0 +1,38 @@
+#include <Servo.h>
+
+const int PINO_BOTAO = 7;
+const int PINO_SERVO = A0;
+
+Servo meuServo;
+
+int controle = 0;                
+bool estadoAnterior = HIGH;      
+unsigned long ultimoDebounce = 0;
+const unsigned long TEMPO_DEBOUNCE = 50;
+
+void setup() {
+  pinMode(PINO_BOTAO, INPUT_PULLUP); 
+  meuServo.attach(PINO_SERVO);
+  meuServo.write(0);                
+}
+
+void loop() {
+  bool leitura = digitalRead(PINO_BOTAO);
+
+  //debounce
+  if (leitura == LOW && estadoAnterior == HIGH &&
+      (millis() - ultimoDebounce) > TEMPO_DEBOUNCE) {
+
+    ultimoDebounce = millis();
+    controle++;
+
+    if (controle == 1) {
+      meuServo.write(180);
+    } else {
+      controle = 0;
+      meuServo.write(0);
+    }
+  }
+
+  estadoAnterior = leitura;
+}
